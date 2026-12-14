@@ -13,6 +13,7 @@ import { resolveContentByPath } from "@/lib/content/resolveContentByPath";
 import { DEFAULT_HEADER_VALUES } from "@/lib/constants/headers";
 import { REGEX } from "@/lib/constants/regex";
 import { logger } from "@/lib/logger/logger";
+import { getPlanIndex, openInChrome } from "@/lib/utils/inApp";
 import { isHlsUrl, VIDEO_CONSTANTS } from "@/lib/constants/video";
 import { trackEvent } from "@/services/analytics/events";
 import { buildDevicePayload } from "@/shared/analytics/utils/buildDevicePayload";
@@ -795,7 +796,14 @@ export default function MovieCampaignClient({ params, initialCampaign, type }: M
     // When "Upgrade Now" is clicked:
     // If user is already logged in -> verify subscription then proceed to /payment
     // If user is NOT logged in -> open Login Modal (Mobile / Email + OTP)
+    useEffect(() => {
+        const index = getPlanIndex(flatPlansList, window.location.search);
+        // only when the link asks for a plan, so a refetch never resets the person's choice
+        if (index) setSelectedPlanIndex(index);
+    }, [flatPlansList.length]);
+
     const handleSelectPlanAndContinue = async () => {
+        if (openInChrome({ plan: selectedPlanIndex ? String(selectedPlanIndex) : undefined })) return;
         const selected = flatPlansList[selectedPlanIndex];
         if (selected && typeof window !== "undefined") {
             sessionStorage.setItem("selectedPlan", JSON.stringify(selected.plan));

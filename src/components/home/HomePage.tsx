@@ -18,6 +18,7 @@ import { appConfig } from "@/lib/config/app.config";
 import { DEFAULT_HEADER_VALUES } from "@/lib/constants/headers";
 import { REGEX } from "@/lib/constants/regex";
 import { logger } from "@/lib/logger/logger";
+import { getPlanIndex, openInChrome } from "@/lib/utils/inApp";
 import { trackEvent } from "@/services/analytics/events";
 import { buildDevicePayload } from "@/shared/analytics/utils/buildDevicePayload";
 import { useAuthStore } from "@/store/useAuthStore";
@@ -543,7 +544,14 @@ export default function HomePage() {
     }
   }
 
+  useEffect(() => {
+    const index = getPlanIndex(flatPlansList, window.location.search);
+    // only when the link asks for a plan, so a refetch never resets the person's choice
+    if (index) setSelectedPlanIndex(index);
+  }, [flatPlansList.length]);
+
   const handleSelectPlanAndContinue = () => {
+    if (openInChrome({ plan: selectedPlanIndex ? String(selectedPlanIndex) : undefined })) return;
     const selected = flatPlansList[selectedPlanIndex];
     if (selected) {
       localStorage.setItem("selectedPlan", JSON.stringify(selected.plan));
@@ -552,6 +560,9 @@ export default function HomePage() {
   };
 
   const handleInputSubmit = async (contact: string) => {
+    // login comes before plans here, so this tap is the last one before login
+    if (openInChrome()) return;
+
     setError(null);
     setIsVerifying(true);
 

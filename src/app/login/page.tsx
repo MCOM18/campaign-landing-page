@@ -387,15 +387,12 @@ export default function LoginPage() {
           typeof window !== "undefined"
             ? sessionStorage.getItem("pending_campaign_id") || ""
             : "";
-        const sCouponCode =
-          typeof window !== "undefined"
-            ? new URLSearchParams(window.location.search).get("sCouponCode")
-            : null;
-        const couponQuery = sCouponCode ? `?sCouponCode=${encodeURIComponent(sCouponCode)}` : "";
+        // Keep the whole query (coupon, utm_, gold) through login
+        const query = window.location.search;
         if (pendingCampaignIdForRedirect) {
-          router.push(`/campaign/${encodeURIComponent(pendingCampaignIdForRedirect)}${couponQuery}`);
+          router.push(`/campaign/${encodeURIComponent(pendingCampaignIdForRedirect)}${query}`);
         } else {
-          router.push(`/payment${couponQuery}`);
+          router.push(`/payment${query}`);
         }
       }
     } catch (err: any) {

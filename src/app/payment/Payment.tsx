@@ -97,7 +97,26 @@ function PaymentPage() {
     pollingAttempt,
     pollingMaxAttempts,
     overlayError,
+    completeRedirectPayment,
   } = usePaymentHandler();
+
+  const redirectHandled = useRef(false);
+  useEffect(() => {
+    if (redirectHandled.current || !isAppReady || !isAuthorized || !selectedPlan) return;
+    const pricing = getPricingData(selectedPlan);
+    if (!pricing) return;
+    redirectHandled.current = true;
+    completeRedirectPayment(selectedPlan, pricing).then((res) => {
+      if (!res) return;
+      if (res.success) {
+        setIsNavigating(true);
+        router.push(getSuccessPath());
+      } else {
+        setFailedErrorMsg(res.error || "Payment failed. Please try again.");
+        setShowFailedPopup(true);
+      }
+    });
+  }, [isAppReady, isAuthorized, selectedPlan]);
 
   useEffect(() => {
     if (typeof window !== "undefined") {

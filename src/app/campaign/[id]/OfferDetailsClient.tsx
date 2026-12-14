@@ -13,6 +13,7 @@ import { useOfferByCampaign } from "@/features/offer/hooks/useOfferByCampaign";
 import { appConfig } from "@/lib/config/app.config";
 import { REGEX } from "@/lib/constants/regex";
 import { logger } from "@/lib/logger/logger";
+import { getPlanIndex, openInChrome } from "@/lib/utils/inApp";
 import { useBootstrap } from "@/lib/bootstrap/BootstrapContext";
 import { useAuthStore } from "@/store/useAuthStore";
 import api from "@/utils/apiClient";
@@ -97,7 +98,11 @@ export default function OfferDetailsClient({ params }: OfferDetailsClientProps) 
 
   const getPaymentPath = () => {
     const enteredCoupon = (couponInput || sCouponCode || "").trim();
-    return enteredCoupon ? `/payment?sCouponCode=${encodeURIComponent(enteredCoupon)}` : "/payment";
+    // keep utm_, gold etc. in the address
+    const params = new URLSearchParams(window.location.search);
+    if (enteredCoupon) params.set("sCouponCode", enteredCoupon);
+    const query = params.toString();
+    return query ? `/payment?${query}` : "/payment";
   };
 
   const { isAppReady } = useBootstrap();
@@ -289,6 +294,12 @@ export default function OfferDetailsClient({ params }: OfferDetailsClientProps) 
 
   const selectedPlanObj = flatPlansList[selectedPlanIndex] || flatPlansList[0];
 
+  useEffect(() => {
+    const index = getPlanIndex(flatPlansList, window.location.search);
+    // only when the link asks for a plan, so a refetch never resets the person's choice
+    if (index) setSelectedPlanIndex(index);
+  }, [flatPlansList.length]);
+
   // Active features list (fallback to standard 4 JOJO Gold features if empty)
   const activeFeatures: any[] =
     selectedPlanObj?.plan?.aFeatures?.length > 0
@@ -305,7 +316,13 @@ export default function OfferDetailsClient({ params }: OfferDetailsClientProps) 
     return false;
   };
 
+  const chromeParams = () => ({
+    plan: selectedPlanIndex ? String(selectedPlanIndex) : undefined,
+    sCouponCode: couponInput.trim() || undefined,
+  });
+
   const handleRedeemClick = () => {
+    if (openInChrome(chromeParams())) return;
     if (selectedPlanObj?.plan) {
       localStorage.setItem("selectedPlan", JSON.stringify(selectedPlanObj.plan));
     }
@@ -685,6 +702,8 @@ export default function OfferDetailsClient({ params }: OfferDetailsClientProps) 
   );
 
   const handleLoginClick = () => {
+    if (openInChrome(chromeParams())) return;
+
     if (campaignId) {
       sessionStorage.setItem("pending_campaign_id", campaignId);
     }
@@ -733,7 +752,7 @@ export default function OfferDetailsClient({ params }: OfferDetailsClientProps) 
     }
 
     // Carry the coupon through login so it auto-fills when the user lands back here
-    router.push(sCouponCode ? `/login?sCouponCode=${encodeURIComponent(sCouponCode)}` : "/login");
+    router.push(`/login${window.location.search}`);
   };
 
   const isLoggedIn = checkIsLoggedIn();
