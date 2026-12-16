@@ -7,6 +7,10 @@ ua("Mozilla/5.0 (iPhone) Instagram 300.0");
 assert.equal(isInAppBrowser(), true);
 ua("Mozilla/5.0 (Linux; Android 14) Chrome/130 Mobile Safari/537.36");
 assert.equal(isInAppBrowser(), false);
+ua("Mozilla/5.0 (Linux; Android 14; Pixel 8; wv) AppleWebKit/537.36 Chrome/130 Mobile Safari/537.36");
+assert.equal(isInAppBrowser(), false);
+ua("Mozilla/5.0 (Linux; Android 14; wv) Chrome/130 Mobile Safari/537.36 [FB_IAB/FB4A;FBAV/450.0]");
+assert.equal(isInAppBrowser(), true);
 
 const url = buildCarryUrl("https://s.jojoapp.in/campaign/X?sCouponCode=A", "https://s.jojoapp.in/?utm_source=ig&gold=true", { plan: "1" });
 assert.equal(url, "https://s.jojoapp.in/campaign/X?sCouponCode=A&utm_source=ig&gold=true&plan=1");

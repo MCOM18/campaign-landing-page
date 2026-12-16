@@ -1,6 +1,6 @@
 // Helpers for visitors inside another app's browser (Instagram, Facebook, Messenger).
-// shortcut: JOJO's own app WebViews are not excluded, add their user agent here once known.
-const IN_APP = /Instagram|FBAN|FBAV|FB_IAB|FB4A|Messenger|; wv\)/;
+// Matches by app name only, so JOJO's own app WebView and other apps' WebViews are left alone.
+const IN_APP = /Instagram|FBAN|FBAV|FB_IAB|FB4A|Messenger/;
 const CHROME_TRIED = "chrome_switch_tried";
 
 export const isInAppBrowser = (): boolean =>
