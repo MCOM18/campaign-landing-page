@@ -22,6 +22,7 @@ import { logger } from "@/lib/logger/logger";
 import api from "@/utils/apiClient";
 import { QUICK_UPI_APPS, pickQuickUpiApp, readLastPayment, saveLastPayment, type LastPayment } from "@/lib/utils/lastPayment";
 import { formatPrice } from "@/utils/priceUtil";
+import { readPendingPayment } from "@/lib/utils/pendingPayment";
 
 const UPI_APP_META: Record<string, { name: string; img: string }> = {
   phonepe: { name: "PhonePe", img: "/assets/upi/phone-pe.jpg" },
@@ -112,22 +113,29 @@ function PaymentPage() {
     recheckPayment,
   } = usePaymentHandler();
 
+  // A payment started before this page load: being checked, or still without an answer
+  const [earlierPayment, setEarlierPayment] = useState<"checking" | "pending" | null>(null);
   const redirectHandled = useRef(false);
+  const checkEarlierPayment = async (plan: any, pricing: NonNullable<ReturnType<typeof getPricingData>>) => {
+    if (readPendingPayment(localStorage.getItem("user_id"), pricing.skuId)) setEarlierPayment("checking");
+    const res = await completeRedirectPayment(plan, pricing);
+    setEarlierPayment(res && "pending" in res ? "pending" : null);
+    if (!res || "pending" in res) return;
+    if (res.success) {
+      setIsNavigating(true);
+      router.push(getSuccessPath());
+    } else {
+      setFailedErrorMsg(res.error || "Payment failed. Please try again.");
+      setShowFailedPopup(true);
+    }
+  };
+
   useEffect(() => {
     if (redirectHandled.current || !isAppReady || !isAuthorized || !selectedPlan) return;
     const pricing = getPricingData(selectedPlan);
     if (!pricing) return;
     redirectHandled.current = true;
-    completeRedirectPayment(selectedPlan, pricing).then((res) => {
-      if (!res) return;
-      if (res.success) {
-        setIsNavigating(true);
-        router.push(getSuccessPath());
-      } else {
-        setFailedErrorMsg(res.error || "Payment failed. Please try again.");
-        setShowFailedPopup(true);
-      }
-    });
+    checkEarlierPayment(selectedPlan, pricing);
   }, [isAppReady, isAuthorized, selectedPlan]);
 
   useEffect(() => {
@@ -406,7 +414,7 @@ function PaymentPage() {
   const quickUpiApp = isFreePayment || isOverseasUser ? null : pickQuickUpiApp(osPlatform, upiApps, lastPayment);
 
   const payWithUpiApp = async (appCode: string) => {
-    if (isPreparing || isProcessing || activeAppLoader) return;
+    if (isPreparing || isProcessing || activeAppLoader || earlierPayment === "checking") return;
 
     const storedPhone = localStorage.getItem("user_phone");
     const userData = (() => { try { return JSON.parse(localStorage.getItem("userData") || "{}"); } catch { return {}; } })();
@@ -423,6 +431,7 @@ function PaymentPage() {
       return;
     }
 
+    setEarlierPayment(null);
     setIsAwaitingApp(false);
     setActiveAppLoader(appCode);
     try {
@@ -553,6 +562,7 @@ function PaymentPage() {
 
   //*********************************************** */
   const handlePaymentClick = async () => {
+    if (earlierPayment === "checking") return;
 
     if (isFreePayment) {
       // Free plans don't need a mobile number, so no PhoneCollectModal here
@@ -646,6 +656,7 @@ function PaymentPage() {
       return;
     }
 
+    setEarlierPayment(null);
     const data = await preparePayment(selectedPlan, paymentMethod, paymentMethod === "card" ? card.number : undefined);
     if (!data) return;
 
@@ -997,11 +1008,27 @@ function PaymentPage() {
             </div>
           )}
 
+          {earlierPayment && (
+            <div role="status" style={{ marginTop: "20px", padding: "12px", borderRadius: "12px", border: "1px solid rgba(255,255,255,0.2)", color: "#fff", fontSize: "13px" }}>
+              {earlierPayment === "checking"
+                ? "Checking your earlier payment..."
+                : "Your earlier payment isn't confirmed yet. If money was deducted, please don't pay again."}
+              {earlierPayment === "pending" && (
+                <button
+                  onClick={() => checkEarlierPayment(selectedPlan, pricingData)}
+                  style={{ display: "block", marginTop: "8px", background: "none", border: "none", padding: 0, color: "#FAAF3F", textDecoration: "underline", cursor: "pointer" }}
+                >
+                  Check status
+                </button>
+              )}
+            </div>
+          )}
+
           {/* One-tap pay */}
           {quickUpiApp && (
             <button
               onClick={() => payWithUpiApp(quickUpiApp)}
-              disabled={isProcessing || isPreparing}
+              disabled={isProcessing || isPreparing || earlierPayment === "checking"}
               className="prcoess-btn"
               style={{ marginTop: "20px" }}
             >
@@ -1221,7 +1248,7 @@ function PaymentPage() {
             {/* Pay button */}
             <button
               onClick={handlePaymentClick}
-              disabled={isProcessing || isPreparing || isCheckingGold}
+              disabled={isProcessing || isPreparing || isCheckingGold || earlierPayment === "checking"}
               className="prcoess-btn"
               style={{ marginTop: "28px" }}
             >

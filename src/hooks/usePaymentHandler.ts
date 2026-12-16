@@ -1,6 +1,7 @@
 import { appConfig } from "@/lib/config/app.config";
 import { logger } from "@/lib/logger/logger";
 import { isInAppBrowser } from "@/lib/utils/inApp";
+import { clearPendingPayment, readPendingPayment, savePendingPayment } from "@/lib/utils/pendingPayment";
 import { trackEvent } from "@/services/analytics/events";
 import { buildDevicePayload } from "@/shared/analytics/utils/buildDevicePayload";
 import { useRouter } from "next/navigation";
@@ -195,10 +196,9 @@ export const usePaymentHandler = () => {
         try { setSelectedProfile(JSON.parse(profile)); } catch { /* ignore */ }
       }
 
-      // On page refresh / mount, clear the cached payment initiation details
+      // On page refresh / mount, clear the cached order so the next tap starts a new one.
+      // The payment tokens stay: a payment may still be waiting to be verified.
       localStorage.removeItem("payment_init_data");
-      localStorage.removeItem("payment_sToken");
-      localStorage.removeItem("payment_sProviderToken");
     }
   }, []);
 
@@ -423,6 +423,8 @@ export const usePaymentHandler = () => {
         sToken: sToken,
       });
 
+      if (result.success || !("timeout" in result)) clearPendingPayment();
+
       if (result.success) {
         const verificationData = result.data?.data;
         localStorage.setItem("payment_status", "SUCCESS");
@@ -498,7 +500,9 @@ export const usePaymentHandler = () => {
 
         localStorage.setItem("payment_success_state", JSON.stringify({
           planModel: selectedPlan,
-          userData: { user_id: userId },
+          userData: { user_id: localStorage.getItem("user_id") },
+          // lets /success ask the server again before showing anything
+          verifyPayload: { ePaymentProvider: "RZP", sOrderId: paymentId, sProviderToken, sToken },
           paymentType: matchedType,
           matchedType,
           matchedRecord,
@@ -588,22 +592,68 @@ export const usePaymentHandler = () => {
     }
   };
 
+  // Other pages and Back remove the tokens, so put the saved ones back before verifying
+  const restorePendingPayment = (skuId: string) => {
+    const pending = readPendingPayment(localStorage.getItem("user_id"), skuId);
+    if (pending) {
+      localStorage.setItem("payment_sToken", pending.sToken);
+      localStorage.setItem("payment_sProviderToken", pending.sProviderToken);
+    }
+    return pending;
+  };
+
+  // ── Payment interrupted by a reload ────────────────────────────────────────
+  // Returns null when there is nothing to report.
+  const resumePendingPayment = async (selectedPlan: any, pricingData: PricingData) => {
+    const pending = restorePendingPayment(pricingData.skuId);
+    if (!pending) return null;
+
+    const pollId = ++activePollIdRef.current;
+    const result = await pollVerifyPayment({
+      ePaymentProvider: pending.gateway,
+      sOrderId: pending.orderId,
+      sProviderToken: pending.sProviderToken,
+      sToken: pending.sToken,
+    }, INTENT_POLLING_CONFIG.MAX_ATTEMPTS, INTENT_POLLING_CONFIG.RETRY_DELAY_MS,
+      () => pollId !== activePollIdRef.current);
+
+    // a newer payment took over
+    if ("stopped" in result) return null;
+    if ("timeout" in result) return { success: false, pending: true };
+    if (!result.success) {
+      clearPendingPayment();
+      return { success: false, error: result.error };
+    }
+    await registerPaymentStatus(PurchaseStatus.SUCCESS, pending.sToken, pending.gateway);
+    return handlePaymentSuccess(
+      { razorpay_payment_id: pending.orderId, razorpay_order_id: pending.orderId },
+      selectedPlan,
+      pricingData,
+      pending.method
+    );
+  };
+
   // ── Return from redirect checkout ──────────────────────────────────────────
-  // Returns null when the URL carries no redirect result.
+  // Without a redirect result in the URL, looks for an interrupted payment instead.
   const completeRedirectPayment = async (selectedPlan: any, pricingData: PricingData) => {
     const url = new URL(window.location.href);
     const paymentId = url.searchParams.get("razorpay_payment_id");
     const paymentError = url.searchParams.get("payment_error");
-    if (!paymentId && !paymentError) return null;
+    if (!paymentId && !paymentError) return resumePendingPayment(selectedPlan, pricingData);
 
     const orderId = url.searchParams.get("razorpay_order_id") || "";
     ["razorpay_payment_id", "razorpay_order_id", "razorpay_signature", "payment_error"]
       .forEach((key) => url.searchParams.delete(key));
     window.history.replaceState(null, "", url.toString());
 
+    const pending = restorePendingPayment(pricingData.skuId);
     const sToken = localStorage.getItem("payment_sToken");
     if (!paymentId) {
-      if (sToken) await registerPaymentStatus(PurchaseStatus.FAILED, sToken);
+      // An error can arrive for a payment that went through, so verify before recording it
+      const checked = await resumePendingPayment(selectedPlan, pricingData);
+      if (checked?.success) return checked;
+      // no answer yet: keep the record, so the next visit checks again
+      if (pending && !(checked && "pending" in checked)) await registerPaymentStatus(PurchaseStatus.FAILED, pending.sToken, pending.gateway);
       return { success: false, error: paymentError as string };
     }
     if (sToken) await registerPaymentStatus(PurchaseStatus.SUCCESS, sToken);
@@ -810,6 +860,16 @@ export const usePaymentHandler = () => {
           sessionStorage.setItem("redirect_payment_method", paymentMethod);
         }
 
+        savePendingPayment({
+          userId: localStorage.getItem("user_id") || "",
+          skuId: pricingData.skuId,
+          orderId: orderDetails.order_id || "",
+          sToken: initiateData.sToken,
+          sProviderToken: localStorage.getItem("payment_sProviderToken") || "",
+          gateway: initiateData.ePaymentGateway || "RZP",
+          method: paymentMethod,
+        });
+
         // Synchronous construction — preserves user gesture ✅
         const rzp = new window.Razorpay({ key: RAZORPAY_KEY });
 
@@ -888,6 +948,7 @@ export const usePaymentHandler = () => {
             await registerPaymentStatus(finalStatus, initiateData.sToken, initiateData.ePaymentGateway || "RZP");
           }
 
+          clearPendingPayment();
           toast.error(msg);
           setIsProcessing(false);
 
@@ -984,6 +1045,7 @@ export const usePaymentHandler = () => {
                       razorpay_signature: "",
                     }, selectedPlan, pricingData, paymentMethod));
                   } else {
+                    clearPendingPayment();
                     isResolved = true;
                     toast.error(result.error || "Payment verification failed or timed out.");
                     reject(new Error(result.error || "Payment verification failed or timed out."));
@@ -1007,6 +1069,7 @@ export const usePaymentHandler = () => {
         }
       } catch (error) {
         logger.error("executePayment error:", error);
+        clearPendingPayment();
 
         // Track new unified payment_failure event
         try {
