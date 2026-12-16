@@ -1,5 +1,6 @@
 import { appConfig } from "@/lib/config/app.config";
 import { logger } from "@/lib/logger/logger";
+import { isInAppBrowser } from "@/lib/utils/inApp";
 import { trackEvent } from "@/services/analytics/events";
 import { buildDevicePayload } from "@/shared/analytics/utils/buildDevicePayload";
 import { useRouter } from "next/navigation";
@@ -566,6 +567,33 @@ export const usePaymentHandler = () => {
     }
   };
 
+  // ── Return from redirect checkout ──────────────────────────────────────────
+  // Returns null when the URL carries no redirect result.
+  const completeRedirectPayment = async (selectedPlan: any, pricingData: PricingData) => {
+    const url = new URL(window.location.href);
+    const paymentId = url.searchParams.get("razorpay_payment_id");
+    const paymentError = url.searchParams.get("payment_error");
+    if (!paymentId && !paymentError) return null;
+
+    const orderId = url.searchParams.get("razorpay_order_id") || "";
+    ["razorpay_payment_id", "razorpay_order_id", "razorpay_signature", "payment_error"]
+      .forEach((key) => url.searchParams.delete(key));
+    window.history.replaceState(null, "", url.toString());
+
+    const sToken = localStorage.getItem("payment_sToken");
+    if (!paymentId) {
+      if (sToken) await registerPaymentStatus(PurchaseStatus.FAILED, sToken);
+      return { success: false, error: paymentError as string };
+    }
+    if (sToken) await registerPaymentStatus(PurchaseStatus.SUCCESS, sToken);
+    return handlePaymentSuccess(
+      { razorpay_payment_id: paymentId, razorpay_order_id: orderId },
+      selectedPlan,
+      pricingData,
+      sessionStorage.getItem("redirect_payment_method") || "card"
+    );
+  };
+
   // ── STEP 1: preparePayment ─────────────────────────────────────────────────
   // Call on page load / before button click (async — no gesture needed).
   // Also loads the Razorpay script so executePayment can run synchronously.
@@ -725,7 +753,6 @@ export const usePaymentHandler = () => {
           email: notes.email || localStorage.getItem("user_email") || "customer@razorpay.com",
           contact: notes.contact || localStorage.getItem("user_phone") || "9999999999",
         };
-        logger.info("sunil payment dataa. paymentData", paymentData)
         if (orderDetails.customer_id) paymentData.customer_id = orderDetails.customer_id;
         if (pricingData?.type === "SVOD") paymentData.recurring = 1;
 
@@ -744,6 +771,17 @@ export const usePaymentHandler = () => {
           paymentData["card[expiry_year]"] = paymentDetails.card.year;
           paymentData["card[cvv]"] = paymentDetails.card.cvv;
           paymentData["card[name]"] = paymentDetails.card.name;
+        }
+
+        // In-app browsers block the bank's pop-up, so redirect. The callback is a backend URL that
+        // verifies the signature and sends the browser back to return_url.
+        const callbackUrl = process.env.NEXT_PUBLIC_RAZORPAY_CALLBACK_URL;
+        if (callbackUrl && !intentApp && isInAppBrowser()) {
+          const url = new URL(callbackUrl);
+          url.searchParams.set("return_url", window.location.href);
+          paymentData.callback_url = url.toString();
+          paymentData.redirect = true;
+          sessionStorage.setItem("redirect_payment_method", paymentMethod);
         }
 
         // Synchronous construction — preserves user gesture ✅
@@ -871,14 +909,16 @@ export const usePaymentHandler = () => {
           reject(new Error(msg));
         });
 
-        logger.info("jadiya no payment dataa. paymentData", paymentData)
         if (initiateData?.sToken) {
           registerPaymentStatus(PurchaseStatus.PENDING, initiateData.sToken, initiateData.ePaymentGateway || "RZP");
         }
 
-        if (intentApp && intentApp !== "any") {
-          const appName = intentApp === "google_pay" ? "gpay" : intentApp;
-          rzp.createPayment(paymentData, { app: appName });
+        if (intentApp) {
+          if (intentApp === "any") {
+            rzp.createPayment(paymentData);
+          } else {
+            rzp.createPayment(paymentData, { app: intentApp === "google_pay" ? "gpay" : intentApp });
+          }
 
           // Proactive polling for intent (since Razorpay callbacks may never fire upon return)
           if (initiateData?.sToken) {
@@ -899,6 +939,8 @@ export const usePaymentHandler = () => {
               )
                 .then(async (result) => {
                   if (isResolved || result.stopped) return;
+                  // "any app" has a short poll window: report success only, never a false failure
+                  if (intentApp === "any" && !result.success) return;
 
                   if (result.success) {
                     isResolved = true;
@@ -1056,6 +1098,7 @@ export const usePaymentHandler = () => {
     executePayment,
     initiatePayment,
     isProcessing,
+    completeRedirectPayment,
     isPreparing,
     preparedData,
     pollingAttempt,
