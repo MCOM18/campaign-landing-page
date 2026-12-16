@@ -160,16 +160,23 @@ export const getPricingData = (selectedPlan: any): PricingData | null => {
  * Dynamically loads the Razorpay checkout script.
  * Returns true immediately if already loaded.
  */
+let razorpayLoading: Promise<boolean> | null = null;
+
 export const loadRazorpayScript = (): Promise<boolean> => {
-  return new Promise((resolve) => {
+  if (razorpayLoading) return razorpayLoading;
+  const loading = new Promise<boolean>((resolve) => {
     if (typeof window === "undefined") { resolve(false); return; }
     if (typeof window.Razorpay === "function") { resolve(true); return; }
     const script = document.createElement("script");
     script.src = "https://checkout.razorpay.com/v1/razorpay.js";
     script.onload = () => resolve(true);
-    script.onerror = () => resolve(false);
+    script.onerror = () => { script.remove(); resolve(false); };
     document.body.appendChild(script);
   });
+  razorpayLoading = loading;
+  // a failed load can be retried
+  loading.then((ok) => { if (!ok) razorpayLoading = null; });
+  return loading;
 };
 
 // ─── Hook ─────────────────────────────────────────────────────────────────────
@@ -212,6 +219,17 @@ export const usePaymentHandler = () => {
   // Bumped whenever a new intent poll starts (or on cleanup/unmount) so stale loops stop
   const activePollIdRef = useRef(0);
   useEffect(() => () => { activePollIdRef.current++; }, []);
+
+  // Only the newest checkout may release the Pay button
+  const checkoutRef = useRef(0);
+  const releaseCheckout = () => {
+    checkoutRef.current++;
+    setIsProcessing(false);
+  };
+
+  // Re-runs verification for the current UPI-app payment
+  const recheckRef = useRef<() => void>(() => {});
+  const recheckPayment = () => recheckRef.current();
 
   const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -493,7 +511,10 @@ export const usePaymentHandler = () => {
 
       // Verification failed
       localStorage.setItem("payment_status", "FAILED");
-      const errorMessage = (result as any).error || "Payment verification failed";
+      // No answer is not the same as a failed payment: warn against paying twice
+      const errorMessage = "timeout" in result
+        ? "We couldn't confirm your payment yet. If money was deducted, please don't pay again."
+        : (result as any).error || "Payment verification failed";
 
       // Track new unified payment_failure event
       try {
@@ -733,7 +754,12 @@ export const usePaymentHandler = () => {
   // No await here — createPayment must fire within the same user gesture tick.
 
   const executePayment = (
-    selectedPlan: any, paymentMethod: string, paymentDetails: any, pricingData: PricingData, initiateData: PaymentInitData, intentApp?: string, p0?: () => void): Promise<any> => {
+    selectedPlan: any, paymentMethod: string, paymentDetails: any, pricingData: PricingData, initiateData: PaymentInitData, intentApp?: string, onPending?: () => void): Promise<any> => {
+    const checkout = ++checkoutRef.current;
+    // A redirect checkout leaves the page on purpose, so it must not arm the leave-page warning
+    const redirects = !intentApp && !!process.env.NEXT_PUBLIC_RAZORPAY_CALLBACK_URL && isInAppBrowser();
+    if (!redirects) setIsProcessing(true);
+
     return new Promise((resolve, reject) => {
       let isResolved = false;
       try {
@@ -805,12 +831,11 @@ export const usePaymentHandler = () => {
             await registerPaymentStatus(PurchaseStatus.SUCCESS, initiateData.sToken, initiateData.ePaymentGateway || "RZP");
           }
 
-          await handlePaymentSuccess({
+          resolve(await handlePaymentSuccess({
             razorpay_payment_id: response.razorpay_payment_id,
             razorpay_order_id: response.razorpay_order_id,
             razorpay_signature: response.razorpay_signature,
-          }, selectedPlan, pricingData, paymentMethod);
-          resolve({ success: true });
+          }, selectedPlan, pricingData, paymentMethod));
         });
 
         rzp.on("payment.error", async (error: any) => {
@@ -844,13 +869,11 @@ export const usePaymentHandler = () => {
                   toast.success("Payment successful! Verified.");
                   await registerPaymentStatus(PurchaseStatus.SUCCESS, initiateData.sToken, initiateData.ePaymentGateway || "RZP");
 
-                  await handlePaymentSuccess({
+                  resolve(await handlePaymentSuccess({
                     razorpay_payment_id: errPaymentId || errOrderId || initiateData.oOrderDetails?.order_id || "",
                     razorpay_order_id: errOrderId || initiateData.oOrderDetails?.order_id || "",
                     razorpay_signature: "",
-                  }, selectedPlan, pricingData, paymentMethod);
-
-                  resolve({ success: true });
+                  }, selectedPlan, pricingData, paymentMethod));
                   return; // Don't proceed to fail the payment
                 }
               }
@@ -927,7 +950,12 @@ export const usePaymentHandler = () => {
               // Max 5 verify-payment calls; stops early once a Razorpay callback
               // resolves this payment or a newer intent payment starts
               const pollId = ++activePollIdRef.current;
-              pollVerifyPayment({
+              const isStale = () => isResolved || pollId !== activePollIdRef.current;
+              let checking = false;
+              const check = () => {
+                if (checking || isStale()) return;
+                checking = true;
+                pollVerifyPayment({
                 ePaymentProvider: initiateData.ePaymentGateway || "RZP",
                 sOrderId: initiateData.oOrderDetails?.order_id || initiateData.sOrderId,
                 sProviderToken,
@@ -935,30 +963,43 @@ export const usePaymentHandler = () => {
               },
                 INTENT_POLLING_CONFIG.MAX_ATTEMPTS,
                 INTENT_POLLING_CONFIG.RETRY_DELAY_MS,
-                () => isResolved || pollId !== activePollIdRef.current
+                isStale
               )
                 .then(async (result) => {
                   if (isResolved || result.stopped) return;
-                  // "any app" has a short poll window: report success only, never a false failure
-                  if (intentApp === "any" && !result.success) return;
+                  // The user may still be entering their PIN: keep listening, don't report a failure
+                  // ("Other" reports success only: we can't tell which app the user ended up in)
+                  if (!result.success && (intentApp === "any" || "timeout" in result)) {
+                    onPending?.();
+                    return;
+                  }
 
                   if (result.success) {
                     isResolved = true;
                     toast.success("Payment successful! Verified.");
                     await registerPaymentStatus(PurchaseStatus.SUCCESS, initiateData.sToken, initiateData.ePaymentGateway || "RZP");
-                    await handlePaymentSuccess({
+                    resolve(await handlePaymentSuccess({
                       razorpay_payment_id: initiateData.oOrderDetails?.order_id || "",
                       razorpay_order_id: initiateData.oOrderDetails?.order_id || "",
                       razorpay_signature: "",
-                    }, selectedPlan, pricingData, paymentMethod);
-                    resolve({ success: true });
+                    }, selectedPlan, pricingData, paymentMethod));
                   } else {
                     isResolved = true;
                     toast.error(result.error || "Payment verification failed or timed out.");
                     reject(new Error(result.error || "Payment verification failed or timed out."));
                   }
                 })
-                .catch(() => { /* ignore */ });
+                .catch(() => { /* ignore */ })
+                  .finally(() => { checking = false; });
+              };
+              // Coming back from the UPI app is when the answer is most likely to have changed
+              const onReturn = () => {
+                if (isStale()) document.removeEventListener("visibilitychange", onReturn);
+                else if (document.visibilityState === "visible") check();
+              };
+              document.addEventListener("visibilitychange", onReturn);
+              recheckRef.current = check;
+              check();
             }
           }
         } else {
@@ -1007,6 +1048,8 @@ export const usePaymentHandler = () => {
 
         reject(error);
       }
+    }).finally(() => {
+      if (checkout === checkoutRef.current) setIsProcessing(false);
     });
   };
 
@@ -1099,6 +1142,8 @@ export const usePaymentHandler = () => {
     initiatePayment,
     isProcessing,
     completeRedirectPayment,
+    releaseCheckout,
+    recheckPayment,
     isPreparing,
     preparedData,
     pollingAttempt,
