@@ -10,6 +10,9 @@ import { StatusLine } from "@/components/StatusLine";
 import { appConfig } from "@/lib/config/app.config";
 import "./globals.css";
 
+// Meta Pixel ID comes only from NEXT_PUBLIC_META_PIXEL_ID; if unset, the pixel is not loaded.
+const FB_PIXEL_ID = process.env.NEXT_PUBLIC_META_PIXEL_ID;
+
 const poppins = Poppins({
   variable: "--font-poppins",
   subsets: ["latin"],
@@ -142,6 +145,7 @@ export default function RootLayout({
           type="application/ld+json"
           dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLdProduct) }}
         />
+        {FB_PIXEL_ID && (
         <Script
           id="fb-pixel"
           strategy="afterInteractive"
@@ -155,18 +159,21 @@ export default function RootLayout({
               t.src=v;s=b.getElementsByTagName(e)[0];
               s.parentNode.insertBefore(t,s)}(window,document,'script',
               'https://connect.facebook.net/en_US/fbevents.js');
-              fbq('init', '2043234696276290'); 
+              fbq('init', '${FB_PIXEL_ID}');
               fbq('track', 'PageView');
             `,
           }}
         />
+        )}
       </head>
       <body className={`antialiased ${!appConfig.flags.mobileview_web ? "responsive-view" : ""}`} suppressHydrationWarning>
-        <noscript>
-          <img height="1" width="1" style={{ display: "none" }}
-            src="https://www.facebook.com/tr?id=2043234696276290&ev=PageView&noscript=1"
-          />
-        </noscript>
+        {FB_PIXEL_ID && (
+          <noscript>
+            <img height="1" width="1" style={{ display: "none" }}
+              src={`https://www.facebook.com/tr?id=${FB_PIXEL_ID}&ev=PageView&noscript=1`}
+            />
+          </noscript>
+        )}
         {/* Cache bust: {process.env.NEXT_PUBLIC_ENABLE_FACEBOOK_PIXEL} */}
         <ReactQueryProvider>
           <BootstrapProvider>
