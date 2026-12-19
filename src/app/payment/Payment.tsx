@@ -20,6 +20,17 @@ import { appConfig } from "@/lib/config/app.config";
 import { useBootstrap } from "@/lib/bootstrap/BootstrapContext";
 import { logger } from "@/lib/logger/logger";
 import api from "@/utils/apiClient";
+import { QUICK_UPI_APPS, pickQuickUpiApp, readLastPayment, saveLastPayment, type LastPayment } from "@/lib/utils/lastPayment";
+import { formatPrice } from "@/utils/priceUtil";
+import { readPendingPayment } from "@/lib/utils/pendingPayment";
+
+const UPI_APP_META: Record<string, { name: string; img: string }> = {
+  phonepe: { name: "PhonePe", img: "/assets/upi/phone-pe.jpg" },
+  gpay: { name: "GPay", img: "/assets/upi/gpay.png" },
+  google_pay: { name: "GPay", img: "/assets/upi/gpay.png" },
+  paytm: { name: "Paytm", img: "/assets/upi/paytm.webp" },
+  cred: { name: "Cred", img: "/assets/upi/cred.webp" },
+};
 
 function PaymentPage() {
   const router = useRouter();
@@ -97,7 +108,35 @@ function PaymentPage() {
     pollingAttempt,
     pollingMaxAttempts,
     overlayError,
+    completeRedirectPayment,
+    releaseCheckout,
+    recheckPayment,
   } = usePaymentHandler();
+
+  // A payment started before this page load: being checked, or still without an answer
+  const [earlierPayment, setEarlierPayment] = useState<"checking" | "pending" | null>(null);
+  const redirectHandled = useRef(false);
+  const checkEarlierPayment = async (plan: any, pricing: NonNullable<ReturnType<typeof getPricingData>>) => {
+    if (readPendingPayment(localStorage.getItem("user_id"), pricing.skuId)) setEarlierPayment("checking");
+    const res = await completeRedirectPayment(plan, pricing);
+    setEarlierPayment(res && "pending" in res ? "pending" : null);
+    if (!res || "pending" in res) return;
+    if (res.success) {
+      setIsNavigating(true);
+      router.push(getSuccessPath());
+    } else {
+      setFailedErrorMsg(res.error || "Payment failed. Please try again.");
+      setShowFailedPopup(true);
+    }
+  };
+
+  useEffect(() => {
+    if (redirectHandled.current || !isAppReady || !isAuthorized || !selectedPlan) return;
+    const pricing = getPricingData(selectedPlan);
+    if (!pricing) return;
+    redirectHandled.current = true;
+    checkEarlierPayment(selectedPlan, pricing);
+  }, [isAppReady, isAuthorized, selectedPlan]);
 
   useEffect(() => {
     if (typeof window !== "undefined") {
@@ -353,6 +392,78 @@ function PaymentPage() {
 
   const pricingData = getPricingData(selectedPlan);
 
+  const [lastPayment, setLastPayment] = useState<LastPayment | null>(null);
+  // The UPI app answered nothing yet, but the payment may still complete
+  const [isAwaitingApp, setIsAwaitingApp] = useState(false);
+
+  useEffect(() => {
+    const last = readLastPayment(localStorage.getItem("user_id"));
+    setLastPayment(last);
+    if (last?.upiId) setUpiId(last.upiId);
+    if (last?.method === "card") {
+      setActiveMethod(PAYMENT_METHOD.CARD);
+      setPaymentMethod("card");
+    }
+    // have checkout ready before the first tap
+    loadRazorpayScript();
+  }, []);
+
+  const rememberPayment = (details: Omit<LastPayment, "userId">) =>
+    saveLastPayment({ userId: localStorage.getItem("user_id") || "", ...details });
+
+  const quickUpiApp = isFreePayment || isOverseasUser ? null : pickQuickUpiApp(osPlatform, upiApps, lastPayment);
+
+  const payWithUpiApp = async (appCode: string) => {
+    if (isPreparing || isProcessing || activeAppLoader || earlierPayment === "checking") return;
+
+    const storedPhone = localStorage.getItem("user_phone");
+    const userData = (() => { try { return JSON.parse(localStorage.getItem("userData") || "{}"); } catch { return {}; } })();
+    const phoneFromUserData = userData?.phone || userData?.sPhone || userData?.phone_number || userData?.mobile || "";
+    if (!storedPhone && !phoneFromUserData) {
+      clickedIntentAppRef.current = appCode;
+      setShowPhoneModal(true);
+      return;
+    }
+
+    if (!pricingData) {
+      toast.dismiss();
+      toast.error("Pricing data not available");
+      return;
+    }
+
+    setEarlierPayment(null);
+    setIsAwaitingApp(false);
+    setActiveAppLoader(appCode);
+    try {
+      const data = await preparePayment(selectedPlan, "upi");
+      if (!data) {
+        setActiveAppLoader(null);
+        return;
+      }
+
+      if ((data as any).isAlreadyActive) {
+        setActiveAppLoader(null);
+        setShowGoldPopup(true);
+        return;
+      }
+
+      const res = await executePayment(selectedPlan, "upi", { upiId: null }, pricingData, data, appCode, () => setIsAwaitingApp(true));
+      setActiveAppLoader(null);
+      if (res?.success) {
+        if (QUICK_UPI_APPS.includes(appCode)) rememberPayment({ method: "upi", upiApp: appCode });
+        setIsNavigating(true);
+        router.push(getSuccessPath());
+      } else {
+        setFailedErrorMsg(res?.error || "Payment verification failed.");
+        setShowFailedPopup(true);
+      }
+    } catch (err: any) {
+      setActiveAppLoader(null);
+      setFailedErrorMsg(err?.message || "Payment failed.");
+      setShowFailedPopup(true);
+    }
+  };
+
   useEffect(() => {
     if (isMounted && !selectedPlan) {
       toast.dismiss();
@@ -370,7 +481,8 @@ function PaymentPage() {
 
   useEffect(() => {
     const handleBeforeUnload = (e: BeforeUnloadEvent) => {
-      if (isProcessing) {
+      // opening a UPI app can itself fire this event
+      if (isProcessing && !activeAppLoader) {
         e.preventDefault();
         e.returnValue = "Payment is being processed. Are you sure you want to leave?";
         return e.returnValue;
@@ -378,7 +490,7 @@ function PaymentPage() {
     };
     window.addEventListener("beforeunload", handleBeforeUnload);
     return () => window.removeEventListener("beforeunload", handleBeforeUnload);
-  }, [isProcessing]);
+  }, [isProcessing, activeAppLoader]);
 
   const luhnCheck = (num: string) => {
     const digits = num.replace(/\s/g, '').split('').reverse();
@@ -450,6 +562,7 @@ function PaymentPage() {
 
   //*********************************************** */
   const handlePaymentClick = async () => {
+    if (earlierPayment === "checking") return;
 
     if (isFreePayment) {
       // Free plans don't need a mobile number, so no PhoneCollectModal here
@@ -543,6 +656,7 @@ function PaymentPage() {
       return;
     }
 
+    setEarlierPayment(null);
     const data = await preparePayment(selectedPlan, paymentMethod, paymentMethod === "card" ? card.number : undefined);
     if (!data) return;
 
@@ -569,6 +683,7 @@ function PaymentPage() {
     executePayment(selectedPlan, paymentMethod, paymentDetails, pricingData, data)
       .then((res: any) => {
         if (res?.success) {
+          rememberPayment(paymentMethod === "upi" ? { method: "upi", upiId } : { method: "card" });
           setIsNavigating(true);
           router.push(getSuccessPath());
         } else {
@@ -647,36 +762,7 @@ function PaymentPage() {
             }
 
             if (intentApp) {
-              setActiveAppLoader(intentApp);
-              preparePayment(selectedPlan, "upi")
-                .then((data) => {
-                  if (!data) {
-                    setActiveAppLoader(null);
-                    return;
-                  }
-                  executePayment(selectedPlan, "upi", { upiId: null }, pricingData, data, intentApp, () => setActiveAppLoader(null))
-                    .then((res: any) => {
-                      if (!res) return;
-                      setActiveAppLoader(null);
-                      if (res?.success) {
-                        setIsNavigating(true);
-                        router.push(getSuccessPath());
-                      } else {
-                        setFailedErrorMsg(res?.error || "Payment verification failed.");
-                        setShowFailedPopup(true);
-                      }
-                    })
-                    .catch((err: any) => {
-                      setActiveAppLoader(null);
-                      setFailedErrorMsg(err?.message || "Payment failed.");
-                      setShowFailedPopup(true);
-                    });
-                })
-                .catch((err) => {
-                  setActiveAppLoader(null);
-                  toast.dismiss();
-                  toast.error(err?.message || "Failed to prepare payment.");
-                });
+              payWithUpiApp(intentApp);
             } else {
               handlePaymentClick();
             }
@@ -814,10 +900,20 @@ function PaymentPage() {
               {activeAppLoader === "any" ? "Redirecting to UPI App" : `Redirecting to ${activeAppLoader.charAt(0).toUpperCase() + activeAppLoader.slice(1)}`}
             </p>
             <p className="pay-overlay-subtitle">
-              Connecting secure bridge to your mobile app. Please authorize the UPI transaction request.
+              {isAwaitingApp
+                ? "Still waiting for confirmation. Finish the payment in your UPI app. If money was deducted, don't pay again."
+                : "Connecting secure bridge to your mobile app. Please authorize the UPI transaction request."}
             </p>
+            {isAwaitingApp && (
+              <button onClick={recheckPayment} className="btn-primary active" style={{ marginTop: "16px", marginRight: "12px", padding: "8px 16px", fontSize: "14px" }}>
+                Check status
+              </button>
+            )}
             <button
-              onClick={() => setActiveAppLoader(null)}
+              onClick={() => {
+                setActiveAppLoader(null);
+                releaseCheckout();
+              }}
               style={{
                 marginTop: "16px",
                 padding: "8px 16px",
@@ -829,7 +925,7 @@ function PaymentPage() {
                 fontSize: "14px",
               }}
             >
-              Cancel
+              {isAwaitingApp ? "Close" : "Cancel"}
             </button>
           </div>
         </div>
@@ -912,6 +1008,34 @@ function PaymentPage() {
             </div>
           )}
 
+          {earlierPayment && (
+            <div role="status" style={{ marginTop: "20px", padding: "12px", borderRadius: "12px", border: "1px solid rgba(255,255,255,0.2)", color: "#fff", fontSize: "13px" }}>
+              {earlierPayment === "checking"
+                ? "Checking your earlier payment..."
+                : "Your earlier payment isn't confirmed yet. If money was deducted, please don't pay again."}
+              {earlierPayment === "pending" && (
+                <button
+                  onClick={() => checkEarlierPayment(selectedPlan, pricingData)}
+                  style={{ display: "block", marginTop: "8px", background: "none", border: "none", padding: 0, color: "#FAAF3F", textDecoration: "underline", cursor: "pointer" }}
+                >
+                  Check status
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* One-tap pay */}
+          {quickUpiApp && (
+            <button
+              onClick={() => payWithUpiApp(quickUpiApp)}
+              disabled={isProcessing || isPreparing || earlierPayment === "checking"}
+              className="prcoess-btn"
+              style={{ marginTop: "20px" }}
+            >
+              Pay {pricingData.currencySymbol}{formatPrice(pricingData.price)} with {UPI_APP_META[quickUpiApp].name}
+            </button>
+          )}
+
           {/* Payment methods */}
           <div style={{ marginTop: "24px" }}>
             {!isFreePayment && (
@@ -941,19 +1065,11 @@ function PaymentPage() {
                         <>
                           <div className="apps-container" style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: "10px" }}>
                             {upiApps
-                              .filter((appCode) => ["phonepe", "gpay", "google_pay", "paytm", "cred"].includes(appCode.toLowerCase()))
+                              .filter((appCode) => QUICK_UPI_APPS.includes(appCode.toLowerCase()))
                               .slice(0, 4)
                               .map((appCode) => {
-                                const metadata: Record<string, any> = {
-                                  phonepe: { name: "PhonePe", img: "/assets/upi/phone-pe.jpg" },
-                                  gpay: { name: "GPay", img: "/assets/upi/gpay.png" },
-                                  google_pay: { name: "GPay", img: "/assets/upi/gpay.png" },
-                                  paytm: { name: "Paytm", img: "/assets/upi/paytm.webp" },
-                                  bhim: { name: "BHIM", img: "/assets/upi/bhim.png" },
-                                  cred: { name: "Cred", img: "/assets/upi/cred.webp" },
-                                };
                                 const cleanCode = appCode.toLowerCase();
-                                const meta = metadata[cleanCode] || { name: appCode, img: "/assets/upi/other_upis.png" };
+                                const meta = UPI_APP_META[cleanCode] || { name: appCode, img: "/assets/upi/other_upis.png" };
                                 const isThisLoading = activeAppLoader === cleanCode;
 
                                 return (
@@ -961,59 +1077,7 @@ function PaymentPage() {
                                     key={cleanCode}
                                     className={`app-card ${activeAppLoader && !isThisLoading ? "opacity-50 pointer-events-none" : ""}`}
                                     style={{ padding: "12px 6px", gap: "8px", borderRadius: "12px" }}
-                                    onClick={async () => {
-                                      if (isPreparing || activeAppLoader) return;
-
-                                      const storedPhone = localStorage.getItem("user_phone");
-                                      const userData = (() => { try { return JSON.parse(localStorage.getItem("userData") || "{}"); } catch { return {}; } })();
-                                      const phoneFromUserData = userData?.phone || userData?.sPhone || userData?.phone_number || userData?.mobile || "";
-                                      if (!storedPhone && !phoneFromUserData) {
-                                        clickedIntentAppRef.current = cleanCode;
-                                        setShowPhoneModal(true);
-                                        return;
-                                      }
-
-                                      if (!pricingData) {
-                                        toast.dismiss();
-                                        toast.error("Pricing data not available");
-                                        return;
-                                      }
-
-                                      setActiveAppLoader(cleanCode);
-                                      try {
-                                        const data = await preparePayment(selectedPlan, "upi");
-                                        if (!data) {
-                                          setActiveAppLoader(null);
-                                          return;
-                                        }
-
-                                        if ((data as any).isAlreadyActive) {
-                                          setActiveAppLoader(null);
-                                          setShowGoldPopup(true);
-                                          return;
-                                        }
-
-                                        executePayment(selectedPlan, "upi", { upiId: null }, pricingData, data, cleanCode, () => setActiveAppLoader(null))
-                                          .then((res: any) => {
-                                            if (!res) return; // if it was aborted earlier
-                                            setActiveAppLoader(null);
-                                            if (res?.success) {
-                                              setIsNavigating(true);
-                                              router.push(getSuccessPath());
-                                            } else {
-                                              setFailedErrorMsg(res?.error || "Payment verification failed.");
-                                              setShowFailedPopup(true);
-                                            }
-                                          })
-                                          .catch((err: any) => {
-                                            setActiveAppLoader(null);
-                                            setFailedErrorMsg(err?.message || "Payment failed.");
-                                            setShowFailedPopup(true);
-                                          });
-                                      } catch (err) {
-                                        setActiveAppLoader(null);
-                                      }
-                                    }}
+                                    onClick={() => payWithUpiApp(cleanCode)}
                                   >
                                     <div className="app-icon-wrapper" style={{ background: "transparent", border: "none", width: "40px", height: "40px", borderRadius: "12px", overflow: "hidden" }}>
                                       {isThisLoading ? (
@@ -1032,58 +1096,7 @@ function PaymentPage() {
                             {osPlatform === "android" && (
                               <div
                                 className={`app-card any-app-card ${activeAppLoader && activeAppLoader !== "any" ? "opacity-50 pointer-events-none" : ""}`}
-                                onClick={async () => {
-                                  if (isPreparing || activeAppLoader) return;
-
-                                  const storedPhone = localStorage.getItem("user_phone");
-                                  const userData = (() => { try { return JSON.parse(localStorage.getItem("userData") || "{}"); } catch { return {}; } })();
-                                  const phoneFromUserData = userData?.phone || userData?.sPhone || userData?.phone_number || userData?.mobile || "";
-                                  if (!storedPhone && !phoneFromUserData) {
-                                    setShowPhoneModal(true);
-                                    return;
-                                  }
-
-                                  if (!pricingData) {
-                                    toast.dismiss();
-                                    toast.error("Pricing data not available");
-                                    return;
-                                  }
-
-                                  setActiveAppLoader("any");
-                                  try {
-                                    const data = await preparePayment(selectedPlan, "upi");
-                                    if (!data) {
-                                      setActiveAppLoader(null);
-                                      return;
-                                    }
-
-                                    if ((data as any).isAlreadyActive) {
-                                      setActiveAppLoader(null);
-                                      setShowGoldPopup(true);
-                                      return;
-                                    }
-
-                                    executePayment(selectedPlan, "upi", { upiId: null }, pricingData, data, "any", () => setActiveAppLoader(null))
-                                      .then((res: any) => {
-                                        if (!res) return;
-                                        setActiveAppLoader(null);
-                                        if (res?.success) {
-                                          setIsNavigating(true);
-                                          router.push(getSuccessPath());
-                                        } else {
-                                          setFailedErrorMsg(res?.error || "Payment verification failed.");
-                                          setShowFailedPopup(true);
-                                        }
-                                      })
-                                      .catch((err: any) => {
-                                        setActiveAppLoader(null);
-                                        setFailedErrorMsg(err?.message || "Payment failed.");
-                                        setShowFailedPopup(true);
-                                      });
-                                  } catch (err) {
-                                    setActiveAppLoader(null);
-                                  }
-                                }}
+                                onClick={() => payWithUpiApp("any")}
                               >
                                 <div className="app-icon-wrapper app-generic" style={{ background: "rgba(255,255,255,0.05)", border: "1px solid rgba(255,255,255,0.1)", width: "40px", height: "40px", borderRadius: "12px", overflow: "hidden" }}>
                                   {activeAppLoader === "any" ? (
@@ -1235,7 +1248,7 @@ function PaymentPage() {
             {/* Pay button */}
             <button
               onClick={handlePaymentClick}
-              disabled={isProcessing || isPreparing || isCheckingGold}
+              disabled={isProcessing || isPreparing || isCheckingGold || earlierPayment === "checking"}
               className="prcoess-btn"
               style={{ marginTop: "28px" }}
             >

@@ -40,7 +40,7 @@ export function useLogout() {
       try {
         // Clear only auth-related items
         localStorage.removeItem('apple_login_in_progress');
-        // Add other auth-specific keys if needed
+        localStorage.removeItem('last_payment_method'); // holds the saved UPI ID
       } catch (e) {
         logger.warn('[Logout] Could not clear some localStorage items', { error: e });
       }

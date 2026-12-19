@@ -1,6 +1,7 @@
 "use client";
 
 import React from "react";
+import { buildCarryUrl, isInAppIOS } from "@/lib/utils/inApp";
 
 interface FailureScreenProps {
   errorMsg?: string | null;
@@ -72,6 +73,26 @@ export const FailureScreen: React.FC<FailureScreenProps> = ({ errorMsg, onClose 
           {errorMsg || "Unfortunately, your payment could not be processed. Please try again."}
         </p>
       </div>
+
+      {/* iPhone inside another app: no way to force Safari, so explain */}
+      {isInAppIOS() && (
+        <div style={{ color: "#e2e2e2", fontSize: "14px", textAlign: "center" }}>
+          <p>Trouble paying? Tap ⋯ and choose Open in external browser.</p>
+          <button
+            type="button"
+            onClick={() => {
+              const campaignId = sessionStorage.getItem("pending_campaign_id");
+              const path = campaignId ? `/campaign/${encodeURIComponent(campaignId)}` : "/";
+              navigator.clipboard?.writeText(
+                buildCarryUrl(window.location.origin + path + window.location.search, localStorage.getItem("source_link"))
+              );
+            }}
+            style={{ background: "none", border: "none", color: "#FAAF3F", textDecoration: "underline", cursor: "pointer" }}
+          >
+            Copy link
+          </button>
+        </div>
+      )}
 
       {/* Button: Try Again */}
       <div style={{ width: "100%" }}>
